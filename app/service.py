@@ -11,6 +11,13 @@ from dataclasses import asdict
 
 from .db import Database
 from .reconciliation import Conflict, Entry, Report, reconcile
+from .returns import (
+    PendingState,
+    alloc_ranges,
+    apply_intake,
+    apply_writeoff,
+    initial_state,
+)
 
 
 class ServiceError(Exception):
@@ -208,6 +215,139 @@ class WaterService:
                 "current_hi": after.current_hi,
             }
 
+    # ---------- 回水核销 ----------
+    def _walk_pending(self) -> tuple[PendingState, list[dict]]:
+        """按流水先后重放放行取水与核销事件。
+
+        返回 (最终待回水可行状态, 逐笔核销快照)。只有 kind='intake' 的
+        放行记录产生待回水；普通补记（backfill）不参与核销。
+        """
+        entries = self.db.list_entries()
+        writeoffs = {w["entry_id"]: w for w in self.db.list_return_writeoffs()}
+        state = initial_state()
+        items: list[dict] = []
+        for e in entries:
+            if e["kind"] == "intake":
+                # 放行取水入账时区间已退化为单点（amount_lo == amount_hi）
+                state = apply_intake(state, e["lock_id"], e["amount_lo"])
+            elif e["kind"] == "return":
+                w = writeoffs.get(e["id"])
+                if w is None:  # 理论上不可达：核销与回水流水同事务写入
+                    raise ServiceError(
+                        500, "corrupt_ledger",
+                        f"回水流水 #{e['id']} 缺少对应核销记录，数据已损坏",
+                    )
+                a1, a2 = alloc_ranges(state, w["mode"], w["lock_id"],
+                                      w["total"])
+                nxt = apply_writeoff(state, w["mode"], w["lock_id"],
+                                     w["total"])
+                if nxt is None:  # 理论上不可达：入库前已校验归属可行
+                    raise ServiceError(
+                        500, "corrupt_ledger",
+                        f"核销单 #{w['id']} 与账上放行记录对不上，数据已损坏",
+                    )
+                state = nxt
+                items.append({
+                    "id": w["id"],
+                    "entry_id": w["entry_id"],
+                    "mode": w["mode"],
+                    "lock_id": w["lock_id"],
+                    "total": w["total"],
+                    "alloc_lock1": {"lo": a1[0], "hi": a1[1]},
+                    "alloc_lock2": {"lo": a2[0], "hi": a2[1]},
+                    "after": self._pending_payload(state),
+                    "created_at": w["created_at"],
+                })
+        return state, items
+
+    @staticmethod
+    def _pending_payload(state: PendingState) -> dict:
+        """每闸待回水的最小/最大升数；max=0 表示该闸确定已排空。"""
+        l1_lo, l1_hi = state.lock1_range()
+        l2_lo, l2_hi = state.lock2_range()
+        return {
+            "total_pending": state.total,
+            "lock1": {"min": l1_lo, "max": l1_hi, "drained": l1_hi == 0},
+            "lock2": {"min": l2_lo, "max": l2_hi, "drained": l2_hi == 0},
+        }
+
+    def pending_returns(self) -> dict:
+        """查每闸待回水量范围（只用已生效的账）。"""
+        with self.db.lock:
+            state, _ = self._walk_pending()
+            return self._pending_payload(state)
+
+    def list_writeoffs(self) -> dict:
+        with self.db.lock:
+            _, items = self._walk_pending()
+            return {"writeoffs": items}
+
+    def request_return_writeoff(
+        self, mode: str, lock_id: int | None, total: int
+    ) -> dict:
+        """回水核销：归属可行且全账核得动才入账，否则原账与待回水照旧。
+
+        成功时一并把总量记成一笔 kind='return' 的不可更正回水流水，
+        后续取水按新池量办理。
+        """
+        with self.db.lock:
+            state, _ = self._walk_pending()
+            new_state = apply_writeoff(state, mode, lock_id, total)
+            if new_state is None:
+                pending = self._pending_payload(state)
+                if mode == "single":
+                    msg = (
+                        f"{lock_id} 号闸待回水最多 "
+                        f"{pending[f'lock{lock_id}']['max']} 升，"
+                        f"无法核销该闸单独回水 {total} 升"
+                    )
+                else:
+                    msg = (
+                        f"两闸待回水合计 {state.total} 升，"
+                        f"无法核销合流回水 {total} 升"
+                    )
+                raise ServiceError(
+                    422, "return_attribution_infeasible", msg,
+                    {"mode": mode, "lock_id": lock_id, "total": total,
+                     "pending": pending},
+                )
+            # 归属可行范围（对核销前状态求值）
+            a1, a2 = alloc_ranges(state, mode, lock_id, total)
+
+            # 试算回水流水入账后的全账（池量不能越出 [0, 容量]）
+            trial_entry = Entry(
+                id=self.db.next_entry_id(),
+                kind="return",
+                direction="in",
+                amount_lo=total,
+                amount_hi=total,
+                measured_after=None,
+                lock_id=None,
+            )
+            meta = self._meta()
+            report = reconcile(
+                self._active_entries() + [trial_entry],
+                meta["initial_level"], meta["capacity"],
+            )
+            self._reject_if_conflict(report)
+
+            # 归属与核账都通过：回水流水与核销单同一事务落库
+            entry_id, writeoff_id = self.db.add_return_with_writeoff(
+                mode, lock_id, total
+            )
+            return {
+                "writeoff_id": writeoff_id,
+                "entry_id": entry_id,
+                "mode": mode,
+                "lock_id": lock_id,
+                "total": total,
+                "alloc_lock1": {"lo": a1[0], "hi": a1[1]},
+                "alloc_lock2": {"lo": a2[0], "hi": a2[1]},
+                "pending": self._pending_payload(new_state),
+                "current_lo": report.current_lo,
+                "current_hi": report.current_hi,
+            }
+
     # ---------- 更正 ----------
     def submit_correction(self, entry_id: int, direction: str, amount_lo: int,
                           amount_hi: int,
@@ -222,8 +362,9 @@ class WaterService:
             if row["kind"] != "backfill":
                 raise ServiceError(
                     422, "correction_target_invalid",
-                    f"流水 #{entry_id} 是船闸确定取水（kind=intake），"
-                    "不可更正；只能更正补记流水",
+                    f"流水 #{entry_id} 类型为 {row['kind']}，不可更正；"
+                    "只能更正普通补记（kind=backfill），船闸取水与"
+                    "回水核销入账的流水均不可更正",
                 )
             self._check_measured(measured_after)
 

@@ -17,7 +17,7 @@ from dataclasses import dataclass
 @dataclass(frozen=True)
 class Entry:
     id: int
-    kind: str  # 'backfill' 补记 | 'intake' 船闸取水
+    kind: str  # 'backfill' 补记 | 'intake' 船闸取水 | 'return' 回水核销入账
     direction: str  # 'in' 回水 | 'out' 取水
     amount_lo: int
     amount_hi: int

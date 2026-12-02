@@ -21,6 +21,7 @@ from .schemas import (
     CorrectionRequest,
     IntakeRequest,
     ResetRequest,
+    ReturnWriteoffRequest,
 )
 from .service import ServiceError, WaterService
 
@@ -45,12 +46,14 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="水运馆双闸蓄水池取水放行 API",
-    version="1.0.0",
+    version="1.1.0",
     description=(
         "两座模型船闸共用一个蓄水池。补记取/回水按整数升闭区间入账，"
         "可附操作后实测池量；核账要求从初始水量起存在同一条变化过程，"
         "满足每笔区间与实测且池量始终在 [0, 容量]。船闸取水仅当当前"
-        "可能的最低池量够用时放行并同步入账。"
+        "可能的最低池量够用时放行并同步入账。两闸合用一根回水管，"
+        "水表只记总量：回水核销按流水先后冲减已放行取水的待回水量，"
+        "合流时保留所有可行归属分法，核销成功即记一笔不可更正的回水流水。"
     ),
     lifespan=lifespan,
 )
@@ -92,7 +95,7 @@ def get_config(request: Request):
 
 @app.post("/admin/reset", tags=["meta"])
 def reset(request: Request, body: ResetRequest):
-    """演示用：清空全部流水与更正单，重设容量和初始水量。"""
+    """演示用：清空全部流水、更正单与本轮核销，重设容量和初始水量。"""
     request.app.state.db.reset(body.capacity, body.initial_level)
     return {
         "reset": True,
@@ -134,6 +137,32 @@ def post_backfill(request: Request, body: BackfillRequest):
 def post_intake(request: Request, body: IntakeRequest):
     """船闸申请取水：最低池量够用才放行，并同步记一笔确定取水。"""
     return service(request).request_intake(body.lock_id, body.amount)
+
+
+@app.post("/returns/writeoff", tags=["return"], status_code=201)
+def post_return_writeoff(request: Request, body: ReturnWriteoffRequest):
+    """回水核销：值班员填报水表总量（正整数升），注明单闸回水或两闸合流。
+
+    按流水先后核销已放行取水的待回水量，每升只核销一次，核销后两闸
+    待回水量都须非负；合流时保留所有可行归属分法。核销成功即把总量
+    记成一笔不可更正的回水流水（kind=return），下次取水按新池量办理。
+    归属无解或全账核不通时，原账与待回水量照旧。
+    """
+    return service(request).request_return_writeoff(
+        body.mode, body.lock_id, body.total
+    )
+
+
+@app.get("/returns/pending", tags=["return"])
+def get_pending_returns(request: Request):
+    """每闸待回水的最小/最大升数；max=0 表示该闸确定已排空。"""
+    return service(request).pending_returns()
+
+
+@app.get("/returns", tags=["return"])
+def get_return_writeoffs(request: Request):
+    """全部核销事件：归属可行范围及每笔之后两闸的待回水区间。"""
+    return service(request).list_writeoffs()
 
 
 @app.post("/corrections", tags=["correction"], status_code=201)

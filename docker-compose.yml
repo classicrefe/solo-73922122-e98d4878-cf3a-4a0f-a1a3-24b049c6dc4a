@@ -1,7 +1,7 @@
 services:
   waterhall:
     build: .
-    image: waterhall-pool:1.0.0
+    image: waterhall-pool:1.1.0
     container_name: waterhall-pool
     ports:
       - "8000:8000"

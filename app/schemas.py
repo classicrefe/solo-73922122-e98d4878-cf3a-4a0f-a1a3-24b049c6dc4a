@@ -33,6 +33,27 @@ class IntakeRequest(BaseModel):
     amount: int = Field(gt=0, description="所需整数升数，必须为正数")
 
 
+class ReturnWriteoffRequest(BaseModel):
+    """回水核销：值班员填报水表总量（正整数升），注明单闸回水或两闸合流。"""
+
+    mode: Literal["single", "combined"] = Field(
+        description="single=某一闸单独回水；combined=两闸合流（水表只记总量）"
+    )
+    lock_id: Literal[1, 2] | None = Field(
+        default=None,
+        description="single 模式必填：单独回水的闸（1 或 2）；combined 模式须留空",
+    )
+    total: int = Field(gt=0, description="回水总量（正整数升，水表读数）")
+
+    @model_validator(mode="after")
+    def _check_lock(self) -> ReturnWriteoffRequest:
+        if self.mode == "single" and self.lock_id is None:
+            raise ValueError("单闸回水（single）必须注明 lock_id：1 或 2")
+        if self.mode == "combined" and self.lock_id is not None:
+            raise ValueError("两闸合流（combined）不应填写 lock_id")
+        return self
+
+
 class CorrectionRequest(BaseModel):
     direction: Literal["in", "out"]
     amount_lo: int = Field(ge=0)
