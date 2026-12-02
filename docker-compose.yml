@@ -1,0 +1,17 @@
+services:
+  waterhall:
+    build: .
+    image: waterhall-pool:1.0.0
+    container_name: waterhall-pool
+    ports:
+      - "8000:8000"
+    environment:
+      DB_PATH: /data/waterhall.db
+      POOL_CAPACITY: "1000"
+      INITIAL_LEVEL: "600"
+    volumes:
+      - waterhall-data:/data
+    restart: unless-stopped
+
+volumes:
+  waterhall-data:
